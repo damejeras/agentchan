@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -134,6 +135,9 @@ struct MessageArgs {
     message: String,
     /// Leave out to start a new session. Give a channel id from an earlier call to send a follow-up.
     channel: Option<String>,
+    /// The absolute path of the folder the agent works in, usually your own working directory.
+    /// Give it to start a new session. Leave it out for a follow-up, which runs in the folder of its channel.
+    cwd: Option<PathBuf>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -241,6 +245,11 @@ impl Server {
             return Err("the server is stopping".into());
         }
         if let Some(id) = args.channel {
+            if args.cwd.is_some() {
+                return Err(
+                    "a follow-up runs in the folder of its channel, so leave out cwd".into(),
+                );
+            }
             return match channels.get_mut(&id) {
                 Some(channel) if channel.agent == agent => {
                     channel.pending += 1;
@@ -254,6 +263,15 @@ impl Server {
                 None => Err(format!("unknown channel: {id}")),
             };
         }
+        let Some(cwd) = args.cwd else {
+            return Err("give cwd, the folder the agent works in, to start a new session".into());
+        };
+        if !cwd.is_absolute() {
+            return Err(format!("cwd is not an absolute path: {}", cwd.display()));
+        }
+        if !cwd.is_dir() {
+            return Err(format!("cwd is not a folder: {}", cwd.display()));
+        }
         let id = loop {
             let id = format!("{:06x}", RandomState::new().hash_one(()) & 0xff_ffff);
             if !channels.contains_key(&id) {
@@ -266,6 +284,7 @@ impl Server {
         let worker = self.workers.spawn(work(
             agent,
             id.clone(),
+            cwd,
             rx,
             stop.clone(),
             self.channels.clone(),
@@ -313,6 +332,7 @@ impl ServerHandler for Server {
 async fn work(
     agent: Agent,
     id: String,
+    cwd: PathBuf,
     mut prompts: mpsc::UnboundedReceiver<String>,
     stop: CancellationToken,
     channels: Channels,
@@ -336,7 +356,7 @@ async fn work(
                 agent.name()
             ))
         } else {
-            let Some(turn) = run(agent, &prompt, session.as_deref(), &stop).await else {
+            let Some(turn) = run(agent, &cwd, &prompt, session.as_deref(), &stop).await else {
                 return;
             };
             turn
@@ -361,6 +381,7 @@ async fn work(
 // Runs one turn. Returns None when `stop` ends it.
 async fn run(
     agent: Agent,
+    cwd: &Path,
     prompt: &str,
     session: Option<&str>,
     stop: &CancellationToken,
@@ -413,6 +434,7 @@ async fn run(
     };
     // The server's own stdin carries the MCP protocol, so the child must never inherit it.
     command
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -729,6 +751,7 @@ mod tests {
         let args = MessageArgs {
             message: "x".into(),
             channel: None,
+            cwd: Some(std::env::temp_dir()),
         };
         assert_eq!(
             server.send(Agent::Claude, args),

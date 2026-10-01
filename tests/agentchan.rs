@@ -35,6 +35,9 @@ garbage)
 flood)
   head -c 17000000 /dev/zero | tr '\0' x
   exit 0 ;;
+pwd)
+  printf '{"type":"result","is_error":false,"session_id":"claude-session","result":"%s"}\n' "$(pwd)"
+  exit 0 ;;
 esac
 printf '{"type":"result","is_error":false,"session_id":"claude-session","result":"resume=%s prompt=%s"}\n' \
   "$resume" "$(printf %s "$prompt" | head -c 20) bytes=$(printf %s "$prompt" | wc -c | tr -d " ")"
@@ -183,10 +186,11 @@ async fn call(
 
 async fn open(
     client: &RunningService<RoleClient, ()>,
+    cwd: &Path,
     tool: &'static str,
     message: &str,
 ) -> String {
-    let sent = call(client, tool, json!({ "message": message }))
+    let sent = call(client, tool, json!({ "message": message, "cwd": cwd }))
         .await
         .unwrap();
     sent["channel"].as_str().unwrap().to_string()
@@ -225,9 +229,9 @@ async fn offers_a_tool_for_each_signed_in_agent() {
 async fn receive_returns_replies_from_any_listed_channel() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let a = open(&client, "claude", "apple").await;
-    let b = open(&client, "codex", "banana").await;
-    let c = open(&client, "grok", "cherry").await;
+    let a = open(&client, fakes.path(), "claude", "apple").await;
+    let b = open(&client, fakes.path(), "codex", "banana").await;
+    let c = open(&client, fakes.path(), "grok", "cherry").await;
     assert_eq!(a.len(), 6);
 
     let mut replies = Vec::new();
@@ -260,7 +264,7 @@ async fn follow_ups_run_in_order_in_the_same_session() {
         ("codex", "codex-thread"),
         ("grok", "grok-session"),
     ] {
-        let channel = open(&client, tool, "one").await;
+        let channel = open(&client, fakes.path(), tool, "one").await;
         let sent = call(
             &client,
             tool,
@@ -295,7 +299,7 @@ async fn follow_ups_run_in_order_in_the_same_session() {
 async fn wrong_calls_are_tool_errors() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let codex = open(&client, "codex", "x").await;
+    let codex = open(&client, fakes.path(), "codex", "x").await;
     call(&client, "receive", json!({ "channels": [codex] }))
         .await
         .unwrap();
@@ -326,13 +330,62 @@ async fn wrong_calls_are_tool_errors() {
     );
     let unknown = call(&client, "close", json!({ "channel": "000000" })).await;
     assert_eq!(unknown, Err("unknown channel: 000000".to_string()));
+
+    let no_folder = call(&client, "claude", json!({ "message": "x" })).await;
+    assert_eq!(
+        no_folder,
+        Err("give cwd, the folder the agent works in, to start a new session".to_string())
+    );
+    let relative = call(&client, "claude", json!({ "message": "x", "cwd": "src" })).await;
+    assert_eq!(
+        relative,
+        Err("cwd is not an absolute path: src".to_string())
+    );
+    let missing = fakes.path().join("missing");
+    let not_a_folder = call(&client, "claude", json!({ "message": "x", "cwd": missing })).await;
+    assert_eq!(
+        not_a_folder,
+        Err(format!("cwd is not a folder: {}", missing.display()))
+    );
+    let follow_up_folder = call(
+        &client,
+        "codex",
+        json!({ "message": "x", "channel": codex, "cwd": fakes.path() }),
+    )
+    .await;
+    assert_eq!(
+        follow_up_folder,
+        Err("a follow-up runs in the folder of its channel, so leave out cwd".to_string())
+    );
+}
+
+#[tokio::test]
+async fn the_agent_works_in_the_folder_the_caller_gives() {
+    let fakes = Fakes::new();
+    let client = fakes.start().await;
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let channel = open(&client, &folder, "claude", "pwd").await;
+    call(
+        &client,
+        "claude",
+        json!({ "message": "pwd", "channel": channel }),
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let reply = call(&client, "receive", json!({ "channels": [channel] }))
+            .await
+            .unwrap();
+        assert_eq!(reply["text"], folder.to_str().unwrap(), "{reply}");
+    }
 }
 
 #[tokio::test]
 async fn a_failed_agent_reports_its_stderr_and_keeps_its_session() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let channel = open(&client, "codex", "fail").await;
+    let channel = open(&client, fakes.path(), "codex", "fail").await;
     let reply = call(&client, "receive", json!({ "channels": [channel] }))
         .await
         .unwrap();
@@ -362,7 +415,7 @@ async fn a_failed_agent_reports_its_stderr_and_keeps_its_session() {
 async fn close_stops_the_agent_and_its_commands_and_wakes_receive() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let channel = open(&client, "claude", "sleep").await;
+    let channel = open(&client, fakes.path(), "claude", "sleep").await;
     let pid = fakes.grandchild().await;
 
     let started = Instant::now();
@@ -389,7 +442,7 @@ async fn a_large_prompt_to_a_noisy_agent_does_not_block() {
     let client = fakes.start().await;
     let prompt = "p".repeat(300_000);
     for tool in ["claude", "grok"] {
-        let channel = open(&client, tool, &prompt).await;
+        let channel = open(&client, fakes.path(), tool, &prompt).await;
         let reply = tokio::time::timeout(
             Duration::from_secs(20),
             call(&client, "receive", json!({ "channels": [channel] })),
@@ -465,7 +518,7 @@ async fn a_signal_before_the_handshake_stops_the_server_and_the_checks() {
 async fn a_cancelled_receive_does_not_take_a_reply() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let channel = open(&client, "claude", "gate").await;
+    let channel = open(&client, fakes.path(), "claude", "gate").await;
     let params = CallToolRequestParams::new("receive").with_arguments(
         json!({ "channels": [channel] })
             .as_object()
@@ -497,7 +550,7 @@ async fn a_signal_to_the_server_stops_the_agents() {
     let fakes = Fakes::new();
     // The client keeps the server's stdin open.
     let (client, server) = fakes.spawn().await;
-    open(&client, "claude", "sleep").await;
+    open(&client, fakes.path(), "claude", "sleep").await;
     let pid = fakes.grandchild().await;
     // SAFETY: kill only sends a signal to the server this test started.
     unsafe { libc::kill(server as libc::pid_t, libc::SIGTERM) };
@@ -513,7 +566,7 @@ async fn a_signal_while_close_waits_for_an_agent_still_stops_it() {
     let fakes = Fakes::new();
     let (client, server) = fakes.spawn().await;
     // The agent and its command ignore SIGTERM, so close waits before it kills them.
-    let channel = open(&client, "claude", "stubborn").await;
+    let channel = open(&client, fakes.path(), "claude", "stubborn").await;
     let pid = fakes.grandchild().await;
     let params = CallToolRequestParams::new("close")
         .with_arguments(json!({ "channel": channel }).as_object().unwrap().clone());
@@ -537,7 +590,7 @@ async fn a_command_the_agent_leaves_running_stops_with_the_turn() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
     // The command keeps the agent's output open.
-    let channel = open(&client, "claude", "background").await;
+    let channel = open(&client, fakes.path(), "claude", "background").await;
     let reply = tokio::time::timeout(
         Duration::from_secs(10),
         call(&client, "receive", json!({ "channels": [channel] })),
@@ -553,7 +606,7 @@ async fn a_command_the_agent_leaves_running_stops_with_the_turn() {
 async fn a_recovered_codex_error_is_not_a_failure() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
-    let channel = open(&client, "codex", "recover").await;
+    let channel = open(&client, fakes.path(), "codex", "recover").await;
     let reply = call(&client, "receive", json!({ "channels": [channel] }))
         .await
         .unwrap();
@@ -570,7 +623,7 @@ async fn output_without_a_reply_is_a_failure() {
         ("codex", "empty", "printed no reply"),
         ("claude", "flood", "printed more than 16 MiB"),
     ] {
-        let channel = open(&client, tool, prompt).await;
+        let channel = open(&client, fakes.path(), tool, prompt).await;
         let reply = call(&client, "receive", json!({ "channels": [channel] }))
             .await
             .unwrap();
@@ -595,7 +648,13 @@ async fn real_agents_answer() {
         if !tools.iter().any(|name| name == tool) {
             continue;
         }
-        let channel = open(&client, tool, "Reply with exactly the word: apple").await;
+        let channel = open(
+            &client,
+            dir.path(),
+            tool,
+            "Reply with exactly the word: apple",
+        )
+        .await;
         let mut reply = call(&client, "receive", json!({ "channels": [channel] }))
             .await
             .unwrap();
@@ -621,7 +680,7 @@ async fn a_follow_up_never_starts_a_new_session_by_itself() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
     // Codex names its thread before the output that is too long, so the follow-up resumes it.
-    let channel = open(&client, "codex", "flood").await;
+    let channel = open(&client, fakes.path(), "codex", "flood").await;
     call(
         &client,
         "codex",
@@ -639,7 +698,7 @@ async fn a_follow_up_never_starts_a_new_session_by_itself() {
     assert_eq!(reply["text"], "resume=codex-thread prompt=again");
 
     // Claude printed no session, so the follow-up cannot resume one.
-    let channel = open(&client, "claude", "garbage").await;
+    let channel = open(&client, fakes.path(), "claude", "garbage").await;
     call(
         &client,
         "claude",

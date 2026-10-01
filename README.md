@@ -4,13 +4,14 @@ An MCP server that lets one coding agent talk to another: Claude Code, Codex or 
 It gives one tool for each agent that is installed and signed in, plus two tools that work
 like Go channels:
 
-- `claude(message, channel?)`, `codex(…)`, `grok(…)` send a message and return a channel id at
-  once. Without `channel`, the message starts a new session. With `channel`, it is a follow-up.
+- `claude(message, cwd?, channel?)`, `codex(…)`, `grok(…)` send a message and return a channel id
+  at once. Without `channel`, the message starts a new session in the folder `cwd`, an absolute
+  path. With `channel`, it is a follow-up and runs in the folder of that channel.
 - `receive(channels)` waits for the first reply on any of the channels, up to 50 s.
 - `close(channel)` stops the agent and ends the channel.
 
 Each channel is one agent session. Each message runs `claude -p`, `codex exec` or `grok --prompt-file`
-in the server's working directory, with permission checks off, and with the settings that agent already has.
+in the folder of its channel, with permission checks off, and with the settings that agent already has.
 
 ## Install
 
@@ -50,7 +51,7 @@ command = "agentchan"
 ## Security
 
 The called agent runs with permission checks off. It can read, write and run anything
-in the server's working directory without asking. Any agent that can call agentchan gets
+in the folder that the caller gives without asking. Any agent that can call agentchan gets
 that access.
 
 When a turn ends, and when a channel closes or the server stops, agentchan kills the agent's
