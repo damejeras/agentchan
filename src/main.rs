@@ -34,16 +34,18 @@ const OUTPUT_LIMIT: u64 = 16 << 20;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Agent {
+    Agy,
     Claude,
     Codex,
     Grok,
 }
 
-const AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Grok];
+const AGENTS: [Agent; 4] = [Agent::Agy, Agent::Claude, Agent::Codex, Agent::Grok];
 
 impl Agent {
     fn name(self) -> &'static str {
         match self {
+            Agent::Agy => "agy",
             Agent::Claude => "claude",
             Agent::Codex => "codex",
             Agent::Grok => "grok",
@@ -53,6 +55,7 @@ impl Agent {
     // True when the agent's CLI is installed and signed in.
     async fn ready(self) -> bool {
         let (program, args): (_, &[_]) = match self {
+            Agent::Agy => ("agy", &["models"]),
             Agent::Claude => ("claude", &["auth", "status"]),
             Agent::Codex => ("codex", &["login", "status"]),
             Agent::Grok => ("grok", &["models"]),
@@ -153,6 +156,13 @@ struct CloseArgs {
 
 #[tool_router]
 impl Server {
+    #[tool(
+        description = "Send a message to Antigravity (agy). Returns at once with the channel id; read the reply with receive. Messages on one channel run in order, one at a time, in the same session."
+    )]
+    fn agy(&self, Parameters(args): Parameters<MessageArgs>) -> Result<String, String> {
+        self.send(Agent::Agy, args)
+    }
+
     #[tool(
         description = "Send a message to Claude Code. Returns at once with the channel id; read the reply with receive. Messages on one channel run in order, one at a time, in the same session."
     )]
@@ -390,6 +400,20 @@ async fn run(
     // flag, other users cannot see it in the process list, and its length is not limited by the
     // argument size limit.
     let mut command = match agent {
+        Agent::Agy => {
+            let mut command = Command::new("agy");
+            command.args([
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+            ]);
+            if let Some(session) = session {
+                command.args(["--resume", session]);
+            }
+            command
+        }
         Agent::Claude => {
             let mut command = Command::new("claude");
             command.args([
@@ -454,6 +478,13 @@ async fn run(
         child.stdout.take().unwrap(),
         child.stderr.take().unwrap(),
     );
+    let input = match agent {
+        Agent::Agy => format!(
+            "{}\n",
+            json!({ "event": "user", "message": { "content": prompt } })
+        ),
+        _ => prompt.to_string(),
+    };
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     // The agent's exit ends the turn, not the end of its output: a command that the agent leaves
     // running can hold the output open.
@@ -465,7 +496,7 @@ async fn run(
                 let mut pipe = pipe;
                 // An agent that exits without reading its prompt breaks the pipe. Its output then
                 // says what went wrong, so the write error is not needed.
-                let _ = pipe.write_all(prompt.as_bytes()).await;
+                let _ = pipe.write_all(input.as_bytes()).await;
             };
             let ((), out, err) =
                 tokio::join!(write, read(out, &mut stdout), read(err, &mut stderr));
@@ -521,6 +552,39 @@ async fn run(
     let stderr = String::from_utf8_lossy(&stderr);
 
     let turn = match agent {
+        Agent::Agy => {
+            let mut session = None;
+            let mut result = None;
+            for v in stdout
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            {
+                match v["event"].as_str() {
+                    Some("init") if session.is_none() => {
+                        session = v["conversation_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                    }
+                    Some("result") => {
+                        let r = &v["result"];
+                        if let Some(id) = r["conversation_id"].as_str().filter(|s| !s.is_empty()) {
+                            session = Some(id.to_string());
+                        }
+                        result = Some(match (r["status"].as_str(), r["response"].as_str()) {
+                            (Some("SUCCESS"), Some(text)) => (true, text.to_string()),
+                            _ => (
+                                false,
+                                r["error"].as_str().unwrap_or_default().to_string(),
+                            ),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            let (ok, text) = result.unwrap_or_default();
+            Some(Turn { session, ok, text })
+        }
         Agent::Claude => serde_json::from_str::<Value>(&stdout).ok().and_then(|v| {
             let ok = !v["is_error"].as_bool()?;
             let text = match v["result"].as_str() {
@@ -703,12 +767,13 @@ async fn main() {
     let serve = async {
         let mut server = server.clone();
         // Offer a tool only for the agents that are installed and signed in.
-        let (claude, codex, grok) = tokio::join!(
+        let (agy, claude, codex, grok) = tokio::join!(
+            Agent::Agy.ready(),
             Agent::Claude.ready(),
             Agent::Codex.ready(),
             Agent::Grok.ready()
         );
-        for (agent, ready) in AGENTS.into_iter().zip([claude, codex, grok]) {
+        for (agent, ready) in AGENTS.into_iter().zip([agy, claude, codex, grok]) {
             if !ready {
                 server.tool_router.remove_route(agent.name());
             }

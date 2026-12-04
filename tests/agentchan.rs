@@ -1,4 +1,4 @@
-// Drives the agentchan binary over MCP. Fake `claude`, `codex` and `grok` scripts on PATH
+// Drives the agentchan binary over MCP. Fake `agy`, `claude`, `codex` and `grok` scripts on PATH
 // print what the real CLIs print, so these tests do not use any agent's plan limits.
 
 use std::fs;
@@ -13,6 +13,53 @@ use rmcp::{RoleClient, ServiceExt};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::process::Command;
+
+const FAKE_AGY: &str = r#"#!/bin/sh
+if [ "$1" = models ]; then
+  if [ -e "$FAKE_DIR/agy-signed-out" ]; then
+    echo "Error: Please sign in to view available models." >&2
+    exit 1
+  fi
+  exit 0
+fi
+resume=new
+while [ $# -gt 0 ]; do [ "$1" = --resume ] && resume=$2; shift; done
+[ -e "$FAKE_DIR/noise" ] && head -c 300000 /dev/zero | tr '\0' x >&2
+lines=0
+line=
+while IFS= read -r l; do
+  lines=$((lines + 1))
+  line=$l
+done
+if [ "$lines" -ne 1 ]; then
+  echo "expected 1 NDJSON line, got $lines" >&2
+  exit 1
+fi
+content=${line#'{"event":"user","message":{"content":"'}
+content=${content%'"}}'}
+if [ "$content" = "$line" ]; then
+  echo "unexpected NDJSON frame" >&2
+  exit 1
+fi
+[ "$content" = empty ] && exit 0
+printf '{"event":"init","conversation_id":"agy-session"}\n'
+if [ "$content" = fail ]; then
+  printf '{"event":"result","result":{"conversation_id":"agy-session","status":"ERROR","response":"","error":"quota exceeded"}}\n'
+  exit 1
+fi
+if [ "$content" = flood ]; then
+  head -c 17000000 /dev/zero | tr '\0' x
+  exit 0
+fi
+bytes=$(printf %s "$content" | wc -c | tr -d " ")
+if [ "$bytes" -gt 100 ]; then
+  printf '{"event":"result","result":{"conversation_id":"agy-session","status":"SUCCESS","response":"resume=%s prompt=%s bytes=%s"}}\n' \
+    "$resume" "$(printf %s "$content" | head -c 20)" "$bytes"
+else
+  printf '{"event":"result","result":{"conversation_id":"agy-session","status":"SUCCESS","response":"resume=%s prompt=%s"}}\n' \
+    "$resume" "$content"
+fi
+"#;
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = auth ] && exit 0
@@ -94,6 +141,7 @@ impl Fakes {
     fn new() -> Fakes {
         let dir = tempfile::tempdir().unwrap();
         for (name, script) in [
+            ("agy", FAKE_AGY),
             ("claude", FAKE_CLAUDE),
             ("codex", FAKE_CODEX),
             ("grok", FAKE_GROK),
@@ -214,10 +262,11 @@ async fn offers_a_tool_for_each_signed_in_agent() {
     let client = fakes.start().await;
     assert_eq!(
         tool_names(&client).await,
-        ["claude", "close", "codex", "grok", "receive"]
+        ["agy", "claude", "close", "codex", "grok", "receive"]
     );
 
     fs::write(fakes.path().join("grok-signed-out"), "").unwrap();
+    fs::write(fakes.path().join("agy-signed-out"), "").unwrap();
     let client = fakes.start().await;
     assert_eq!(
         tool_names(&client).await,
@@ -232,11 +281,12 @@ async fn receive_returns_replies_from_any_listed_channel() {
     let a = open(&client, fakes.path(), "claude", "apple").await;
     let b = open(&client, fakes.path(), "codex", "banana").await;
     let c = open(&client, fakes.path(), "grok", "cherry").await;
+    let d = open(&client, fakes.path(), "agy", "date").await;
     assert_eq!(a.len(), 6);
 
     let mut replies = Vec::new();
-    for _ in 0..3 {
-        let reply = call(&client, "receive", json!({ "channels": [a, b, c] }))
+    for _ in 0..4 {
+        let reply = call(&client, "receive", json!({ "channels": [a, b, c, d] }))
             .await
             .unwrap();
         assert_eq!(reply["ok"], true);
@@ -250,6 +300,7 @@ async fn receive_returns_replies_from_any_listed_channel() {
         (a, "resume=new prompt=apple bytes=5".to_string()),
         (b, "resume=new prompt=banana".to_string()),
         (c, "resume=new prompt=cherry bytes=6".to_string()),
+        (d, "resume=new prompt=date".to_string()),
     ];
     expected.sort();
     assert_eq!(replies, expected);
@@ -260,6 +311,7 @@ async fn follow_ups_run_in_order_in_the_same_session() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
     for (tool, session) in [
+        ("agy", "agy-session"),
         ("claude", "claude-session"),
         ("codex", "codex-thread"),
         ("grok", "grok-session"),
@@ -441,7 +493,7 @@ async fn a_large_prompt_to_a_noisy_agent_does_not_block() {
     fs::write(fakes.path().join("noise"), "").unwrap();
     let client = fakes.start().await;
     let prompt = "p".repeat(300_000);
-    for tool in ["claude", "grok"] {
+    for tool in ["agy", "claude", "grok"] {
         let channel = open(&client, fakes.path(), tool, &prompt).await;
         let reply = tokio::time::timeout(
             Duration::from_secs(20),
@@ -475,7 +527,7 @@ async fn a_hung_readiness_check_does_not_block_the_other_agents() {
     assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(
         tool_names(&client).await,
-        ["claude", "close", "codex", "receive"]
+        ["agy", "claude", "close", "codex", "receive"]
     );
     assert!(
         stops(fakes.grandchild().await).await,
@@ -619,6 +671,9 @@ async fn output_without_a_reply_is_a_failure() {
     let fakes = Fakes::new();
     let client = fakes.start().await;
     for (tool, prompt, text) in [
+        ("agy", "empty", "printed no reply"),
+        ("agy", "fail", "quota exceeded"),
+        ("agy", "flood", "printed more than 16 MiB"),
         ("claude", "garbage", "printed no reply"),
         ("codex", "empty", "printed no reply"),
         ("claude", "flood", "printed more than 16 MiB"),
@@ -635,6 +690,19 @@ async fn output_without_a_reply_is_a_failure() {
     }
 }
 
+#[tokio::test]
+async fn agy_frames_special_prompts_as_a_single_ndjson_line() {
+    let fakes = Fakes::new();
+    let client = fakes.start().await;
+    let prompt = "-flag\nline \"2\" \\ end";
+    let channel = open(&client, fakes.path(), "agy", prompt).await;
+    let reply = call(&client, "receive", json!({ "channels": [channel] }))
+        .await
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["text"], format!("resume=new prompt={prompt}"));
+}
+
 // Runs the real CLIs, so it uses their plan limits. Run it with `cargo test -- --ignored`.
 #[tokio::test]
 #[ignore]
@@ -644,7 +712,7 @@ async fn real_agents_answer() {
     command.current_dir(dir.path());
     let client = ().serve(TokioChildProcess::new(command).unwrap()).await.unwrap();
     let tools = tool_names(&client).await;
-    for tool in ["claude", "codex", "grok"] {
+    for tool in ["agy", "claude", "codex", "grok"] {
         if !tools.iter().any(|name| name == tool) {
             continue;
         }

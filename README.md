@@ -1,16 +1,16 @@
 # agentchan
 
-An MCP server that lets one coding agent talk to another: Claude Code, Codex or Grok.
+An MCP server that lets one coding agent talk to another: Antigravity (`agy`), Claude Code, Codex or Grok.
 It gives one tool for each agent that is installed and signed in, plus two tools that work
 like Go channels:
 
-- `claude(message, cwd?, channel?)`, `codex(…)`, `grok(…)` send a message and return a channel id
+- `agy(message, cwd?, channel?)`, `claude(…)`, `codex(…)`, `grok(…)` send a message and return a channel id
   at once. Without `channel`, the message starts a new session in the folder `cwd`, an absolute
   path. With `channel`, it is a follow-up and runs in the folder of that channel.
 - `receive(channels)` waits for the first reply on any of the channels, up to 50 s.
 - `close(channel)` stops the agent and ends the channel.
 
-Each channel is one agent session. Each message runs `claude -p`, `codex exec` or `grok --prompt-file`
+Each channel is one agent session. Each message runs `agy --input-format stream-json`, `claude -p`, `codex exec` or `grok --prompt-file`
 in the folder of its channel, with permission checks off, and with the settings that agent already has.
 
 ## Install
